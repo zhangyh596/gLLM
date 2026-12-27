@@ -59,7 +59,7 @@ def test_descriptors_reject_noncontiguous_page(pd_transport):
 @pytest.mark.parametrize("length", [1, 4, 5, 8])
 @pytest.mark.parametrize("staged", [False, True])
 def test_write_preserves_tail_and_padding(length, staged, pd_transport):
-    src, dst = _segment(), _segment(padding=64)
+    src, dst = _segment(padding=32), _segment(padding=64)
     count = -(-length // 4)
     source, target = [4, 0][:count], [1, 3][:count]
     for i, bank in enumerate(src.k_cache + src.v_cache):
@@ -74,6 +74,8 @@ def test_write_preserves_tail_and_padding(length, staged, pd_transport):
     receiver = pd_transport(dst, staging_bytes=length * 128 if staged else 0)
     pages = target
     target = receiver.reserve(pages, length, 4, 6)
+    assert target.page_major == (staged and length % 4 == 0)
+    assert len(target.pieces) == count * (2 if target.page_major else 4)
     assert sum(size for _, size, _ in target.pieces) == 2 * 2 * length * 2 * 8 * 2
     pd_transport(src).write(source, length, 4, target, 1)
     if staged:
@@ -107,17 +109,47 @@ def test_staged_writeback_reordered_pages(dtype, pd_transport):
 def test_staging_reuse_and_direct_fallback(pd_transport):
     src, dst = _segment(), _segment()
     writer, receiver = pd_transport(src), pd_transport(dst, staging_bytes=512)
-    for length in (4, 5, 3):
-        pages = [1, 3] if length == 5 else [1]
+    for length in (4, 5, 8, 3):
+        pages = [1, 3] if length > 4 else [1]
         src.cache.arena.backing.fill_(length)
         target = receiver.reserve(pages, length, 4, 6)
-        assert (target.region is receiver.region) == (length == 5)
+        assert (target.region is receiver.region) == (length > 4)
+        assert target.page_major == (length == 4)
         writer.write(pages, length, 4, target, 1)
         receiver.finish(target, pages, length, 4)
         for bank in dst.k_cache + dst.v_cache:
             assert torch.all(bank[1, :length].view(torch.uint8) == length)
     with pytest.raises(ValueError, match="negative"):
         pd_transport(dst, staging_bytes=-1)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_full_pages_keep_layer_order_for_other_dtypes(dtype, pd_transport):
+    receiver = pd_transport(_segment(dtype=dtype), staging_bytes=4096)
+    target = receiver.reserve([4, 0], 8, 4, 6)
+    assert target.region is receiver.staging_region
+    assert not target.page_major and len(target.pieces) == 8
+
+
+@pytest.mark.parametrize("change", ["order", "count", "address", "length", "tail", "dtype"])
+def test_invalid_page_major_layout_rejected_before_write(change, pd_transport):
+    dtype = torch.float16 if change == "dtype" else torch.bfloat16
+    writer = pd_transport(_segment(dtype=dtype))
+    receiver = pd_transport(_segment(dtype=dtype), staging_bytes=4096)
+    length = 7 if change == "tail" else 8
+    target = receiver.reserve([1, 3], length, 4, 6)
+    if change == "address":
+        target.pieces.reverse()
+    elif change == "length":
+        addr, length_bytes, dev = target.pieces[0]
+        target.pieces[0] = (addr, length_bytes - 1, dev)
+    elif change == "count":
+        target.pieces.pop()
+    else:
+        target.page_major = not target.page_major
+    with pytest.raises(HandoffRejected):
+        writer.write([4, 0], length, 4, target, 1)
+    assert writer.peer is None and writer.pending is None
 
 
 @pytest.mark.parametrize("change", ["dtype", "heads", "length", "size", "grid",
@@ -155,9 +187,10 @@ def test_failure_before_the_write_is_a_refusal(pd_transport, monkeypatch, error)
 
 
 @pytest.mark.parametrize("fault", ["launch", "timeout", "error"])
-def test_nixl_failure_never_releases_uncertain_write(pd_transport, monkeypatch, fault):
+@pytest.mark.parametrize("staging_bytes", [0, 512])
+def test_nixl_failure_never_releases_uncertain_write(pd_transport, monkeypatch, fault, staging_bytes):
     writer = pd_transport(_segment())
-    target = pd_transport(_segment()).reserve([1], 4, 4, 6)
+    target = pd_transport(_segment(), staging_bytes=staging_bytes).reserve([1], 4, 4, 6)
     released = []
     monkeypatch.setattr(FakeAgent, "release_xfer_handle", lambda self, h: released.append(h))
     if fault == "launch":
@@ -173,8 +206,8 @@ def test_nixl_failure_never_releases_uncertain_write(pd_transport, monkeypatch, 
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires one CUDA device")
-@pytest.mark.parametrize("staging_bytes", [0, 1024])
-def test_cuda_descriptors_across_streams(pd_transport, staging_bytes):
+@pytest.mark.parametrize("staging_bytes,length", [(0, 5), (1024, 5), (1024, 8)])
+def test_cuda_descriptors_across_streams(pd_transport, staging_bytes, length):
     src, dst = _segment(device="cuda"), _segment(device="cuda", padding=64)
     producer, consumer = torch.cuda.Stream(), torch.cuda.Stream()
     with torch.cuda.stream(producer):
@@ -183,14 +216,14 @@ def test_cuda_descriptors_across_streams(pd_transport, staging_bytes):
         for bank in dst.k_cache + dst.v_cache:
             bank.fill_(-1)
     receiver = pd_transport(dst, staging_bytes=staging_bytes)
-    target = receiver.reserve([1, 3], 5, 4, 6)
-    pd_transport(src).write([4, 0], 5, 4, target, 1)
+    target = receiver.reserve([1, 3], length, 4, 6)
+    pd_transport(src).write([4, 0], length, 4, target, 1)
     with torch.cuda.stream(producer):
-        receiver.finish(target, [1, 3], 5, 4)
+        receiver.finish(target, [1, 3], length, 4)
     with torch.cuda.stream(consumer):
         for i, bank in enumerate(dst.k_cache + dst.v_cache):
-            assert torch.all(bank[1] == i + 5) and torch.all(bank[3, 0] == i + 5)
-            assert torch.all(bank[3, 1:] == -1) and torch.all(bank[0] == -1)
+            assert torch.all(bank[1] == i + 5) and torch.all(bank[3, :length - 4] == i + 5)
+            assert torch.all(bank[3, length - 4:] == -1) and torch.all(bank[0] == -1)
 
 
 def test_core_owns_the_copy_and_first_write(pd_transport):
@@ -212,7 +245,7 @@ def test_core_owns_the_copy_and_first_write(pd_transport):
             assert step == self.plan.step
             return [[0]]  # A real token ID, distinct from a negative placeholder.
 
-    src, dst = _segment(), _segment(padding=64)
+    src, dst = _segment(padding=32), _segment(padding=64)
     p, d = core([1, 3, 4, 5]), core([0, 2, 4])
     prompt = list(range(11, 19))
     p.add_pd_prefill(Request(7, prompt, [], 2, temperature=0))

@@ -33,6 +33,7 @@ class Destination:
     metadata: bytes
     layout: tuple
     pieces: list[tuple[int, int, int]]
+    page_major: bool = False
 
 
 class PDConnector:
@@ -46,6 +47,8 @@ class PDConnector:
         self.layout = self.cache.layout.tensors
         if tuple(bank.name for bank in self.layout) != ("key", "value"):
             raise ValueError("KV handoff requires plain GQA key and value banks")
+        # Only payload bytes count toward staging capacity, never slot padding.
+        self.bytes_per_token = sum(bank.nbytes for bank in self.layout) // segment.page_size
         self.endpoint = NixlEndpoint(f"pd-{uuid4().hex}")
         self.region = self.endpoint.region(self.endpoint.register(self.cache.arena.mapped))
         # Register before publishing metadata: P caches the peer across requests.
@@ -57,7 +60,10 @@ class PDConnector:
         self.peer = None
         self.pending = None
 
-    def _pieces(self, pages, n, size, capacity):
+    def _can_pack_pages(self, n):
+        return n % self.segment.page_size == 0 and all(bank.dtype == torch.bfloat16 for bank in self.layout)
+
+    def _pieces(self, pages, n, size, capacity, *, page_major=False):
         if n <= 0 or size != self.segment.page_size:
             raise ValueError("invalid prompt length or page size")
         if (capacity > self.cache.num_slots or len(pages) != (n + size - 1) // size
@@ -71,11 +77,17 @@ class PDConnector:
         if backing.is_cuda:
             torch.cuda.synchronize(backing.device)
 
-        # Each layer has dense rows within a page, but the page stride also
-        # spans the other layers, the other KV bank and any arena padding.
+        # A full page is dense across layers within each bank. The stride
+        # between pages also spans the other bank and any arena padding.
+        if page_major:
+            if not self._can_pack_pages(n):
+                raise ValueError("page-major staging requires full BF16 pages")
+            banks = (self.cache.tensor("key"), self.cache.tensor("value"))
+        else:
+            banks = self.segment.k_cache + self.segment.v_cache
         pieces = []
         dev = self.region.dev_id
-        for bank in self.segment.k_cache + self.segment.v_cache:
+        for bank in banks:
             first = bank[0]
             if not first.is_contiguous():
                 raise ValueError("non-contiguous KV page")
@@ -97,22 +109,32 @@ class PDConnector:
                 yield rows
 
     def reserve(self, pages, n, size, capacity):
-        pieces = self._pieces(pages, n, size, capacity)
+        # Decide before building descriptors so a direct write stays layer-major.
+        staged = self.staging_region is not None and n * self.bytes_per_token <= self.staging_region.length
+        page_major = staged and self._can_pack_pages(n)
+        pieces = self._pieces(pages, n, size, capacity, page_major=page_major)
         region = self.region
-        if self.staging_region is not None and sum(p[1] for p in pieces) <= self.staging_region.length:
+        if staged:
             region = self.staging_region
             addr = region.base_addr
             for i, (_, length, dev) in enumerate(pieces):
                 pieces[i] = (addr, length, dev)
                 addr += length
-        return Destination(region, self.endpoint.local_meta(), self.layout, pieces)
+        return Destination(region, self.endpoint.local_meta(), self.layout, pieces, page_major)
 
     def finish(self, target, pages, n, size):
         """Drain local copies before Rust can publish the reserved pages."""
         if target.region is self.region:
             return
         keys, values = self.cache.tensor("key"), self.cache.tensor("value")
-        if keys.dtype == values.dtype == torch.bfloat16:
+        if target.page_major:
+            # Staging holds [K/V, logical page, layer, row, head, width].
+            length = n * self.bytes_per_token
+            packed = self.staging[:length].view(keys.dtype).view(2, len(pages), *keys.shape[1:])
+            indices = torch.tensor(pages, device=keys.device, dtype=torch.long)
+            for bank, src in zip((keys, values), packed):
+                bank.index_copy_(0, indices, src)
+        elif keys.dtype == values.dtype == torch.bfloat16:
             self._write_bf16_pages(keys, values, pages, n, size)
         else:
             self._write_rows(pages, n, size)
@@ -122,7 +144,7 @@ class PDConnector:
     def _write_bf16_pages(self, keys, values, pages, n, size):
         # _rows packs K then V, layer-major with no padding after the last token.
         _, layers, _, heads, width = keys.shape
-        length = 2 * layers * n * heads * width * keys.element_size()
+        length = n * self.bytes_per_token
         packed = self.staging[:length].view(keys.dtype).view(2, layers, n, heads, width)
         full, tail = divmod(n, size)
         if full:
@@ -144,14 +166,21 @@ class PDConnector:
             offset = end
 
     def _prepare(self, pages, n, size, target):
-        local = self._pieces(pages, n, size, self.cache.num_slots)
-        if not isinstance(target, Destination) or target.layout != self.layout or len(target.pieces) != len(local):
+        if not isinstance(target, Destination) or target.layout != self.layout:
+            raise ValueError("incompatible KV layout")
+        local = self._pieces(pages, n, size, self.cache.num_slots, page_major=target.page_major)
+        if len(target.pieces) != len(local):
             raise ValueError("incompatible KV layout")
         region = target.region
+        expected = region.base_addr
         for (_, length, _), (addr, count, dev) in zip(local, target.pieces):
             if (length != count or dev != region.dev_id or addr < region.base_addr
                     or addr + count > region.base_addr + region.length):
                 raise ValueError("invalid destination descriptor")
+            if target.page_major:
+                if addr != expected:
+                    raise ValueError("non-contiguous page-major destination")
+                expected += count
         if self.peer != region.agent_name:
             peer = self.endpoint.connect(target.metadata)
             if peer != region.agent_name:
