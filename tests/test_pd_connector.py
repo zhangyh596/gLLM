@@ -33,6 +33,29 @@ def pd_transport(monkeypatch):
     return pd_connector.PDConnector
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("padding", [0, 64])
+@pytest.mark.parametrize("length", [1, 4, 8, 9])
+def test_descriptors_match_page_slices(dtype, padding, length, pd_transport):
+    segment = _segment(num_layers=3, dtype=dtype, padding=padding)
+    connector = pd_transport(segment)
+    size = segment.page_size
+    pages = [5, 0, 3][:(length + size - 1) // size]
+    expected = [
+        (rows.data_ptr(), rows.nbytes, connector.region.dev_id)
+        for rows in connector._rows(pages, length, size)
+    ]
+    assert connector._pieces(pages, length, size, 6) == expected
+
+
+def test_descriptors_reject_noncontiguous_page(pd_transport):
+    segment = _segment()
+    connector = pd_transport(segment)
+    segment.v_cache[-1] = segment.v_cache[-1].transpose(-1, -2)
+    with pytest.raises(ValueError, match="non-contiguous KV page"):
+        connector._pieces([2], 4, 4, 6)
+
+
 @pytest.mark.parametrize("length", [1, 4, 5, 8])
 @pytest.mark.parametrize("staged", [False, True])
 def test_write_preserves_tail_and_padding(length, staged, pd_transport):

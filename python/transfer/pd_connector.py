@@ -71,7 +71,21 @@ class PDConnector:
         if backing.is_cuda:
             torch.cuda.synchronize(backing.device)
 
-        return [(row.data_ptr(), row.nbytes, self.region.dev_id) for row in self._rows(pages, n, size)]
+        # Each layer has dense rows within a page, but the page stride also
+        # spans the other layers, the other KV bank and any arena padding.
+        pieces = []
+        dev = self.region.dev_id
+        for bank in self.segment.k_cache + self.segment.v_cache:
+            first = bank[0]
+            if not first.is_contiguous():
+                raise ValueError("non-contiguous KV page")
+            base = bank.data_ptr()
+            stride = bank.stride(0) * bank.element_size()
+            lengths = [first.nbytes] * len(pages)
+            if n % size:
+                lengths[-1] = (n % size) * (first.nbytes // size)
+            pieces.extend((base + page * stride, length, dev) for page, length in zip(pages, lengths))
+        return pieces
 
     def _rows(self, pages, n, size):
         # Skip padding and the first decode row, including on the last page.
